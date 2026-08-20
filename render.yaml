@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: astarius-auth
+    env: python
+    buildCommand: "echo 'No dependencies needed'"
+    startCommand: "python auth_server.py"
+    plan: free
