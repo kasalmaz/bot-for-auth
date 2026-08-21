@@ -27,14 +27,21 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 BOT_TOKEN = "8885870993:AAHv6LGMfjRo_v1ZjG4B8fhhBHwiHRNjzS8"
 ADMIN_IDS = [410512963, 6818722311]
 PORT = int(os.environ.get("PORT", 8080))
-DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "astarius_auth.db")
+
+# Persistent storage detection (Amvera / Docker volume / Local)
+if os.path.exists("/data") and os.path.isdir("/data"):
+    DATA_DIR = "/data"
+else:
+    DATA_DIR = os.path.dirname(os.path.abspath(__file__))
+
+DB_FILE = os.path.join(DATA_DIR, "astarius_auth.db")
 
 # =============================================================================
 #                             DATABASE SETUP
 # =============================================================================
 
 def get_db():
-    conn = sqlite3.connect(DB_FILE)
+    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -91,7 +98,7 @@ class AuthHTTPHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(response)))
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, User-Agent")
         self.end_headers()
         self.wfile.write(response)
 
@@ -99,7 +106,7 @@ class AuthHTTPHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, User-Agent")
         self.end_headers()
 
     def do_GET(self):
@@ -107,7 +114,8 @@ class AuthHTTPHandler(BaseHTTPRequestHandler):
             self.send_json(200, {
                 "status": "online",
                 "service": "Astarius Auth Server",
-                "version": "1.4"
+                "version": "1.4",
+                "storage": DB_FILE
             })
         else:
             self.send_json(404, {"status": "error", "message": "Endpoint not found"})
@@ -250,6 +258,37 @@ def tg_send_message(chat_id: int, text: str, reply_markup=None):
         payload["reply_markup"] = reply_markup
     return tg_api_call("sendMessage", payload)
 
+def tg_send_document(chat_id: int, file_path: str, caption: str = ""):
+    try:
+        boundary = "----WebKitFormBoundary" + secrets.token_hex(8)
+        filename = os.path.basename(file_path)
+        with open(file_path, "rb") as f:
+            file_bytes = f.read()
+
+        body = bytearray()
+        body.extend(f"--{boundary}\r\n".encode("utf-8"))
+        body.extend(f'Content-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'.encode("utf-8"))
+        
+        if caption:
+            body.extend(f"--{boundary}\r\n".encode("utf-8"))
+            body.extend(f'Content-Disposition: form-data; name="caption"\r\n\r\n{caption}\r\n'.encode("utf-8"))
+
+        body.extend(f"--{boundary}\r\n".encode("utf-8"))
+        body.extend(f'Content-Disposition: form-data; name="document"; filename="{filename}"\r\n'.encode("utf-8"))
+        body.extend(b"Content-Type: application/octet-stream\r\n\r\n")
+        body.extend(file_bytes)
+        body.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument"
+        req = urllib.request.Request(url, data=bytes(body), headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}"
+        })
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        print(f"[!] Error sending document: {e}")
+        return None
+
 def tg_notify_admins(text: str):
     for aid in ADMIN_IDS:
         tg_send_message(aid, text)
@@ -267,6 +306,9 @@ def build_main_keyboard():
             [
                 {"text": "📊 Статистика", "callback_data": "stats"},
                 {"text": "📋 Список лицензий", "callback_data": "list_keys"}
+            ],
+            [
+                {"text": "💾 Скачать бэкап базы данных", "callback_data": "backup_db"}
             ]
         ]
     }
@@ -284,7 +326,7 @@ def handle_tg_message(msg: dict):
     if text == "/start" or text == "/menu":
         welcome_text = (
             "👑 <b>Панель управления Astarius Client v1.4</b>\n\n"
-            "Здесь вы можете генерировать лицензионные ключи, управлять привязкой к железу (HWID) и блокировать нарушителей.\n\n"
+            "Здесь вы можете генерировать лицензионные ключи, управлять привязкой к железу (HWID) и скачивать бэкап базы данных.\n\n"
             "<b>Быстрые команды:</b>\n"
             "• <code>/gen 30 @username</code> — создать ключ на 30 дней\n"
             "• <code>/gen 90 @username</code> — создать ключ на 90 дней\n"
@@ -293,7 +335,8 @@ def handle_tg_message(msg: dict):
             "• <code>/ban AST-XXXX... Причина</code> — заблокировать ключ\n"
             "• <code>/unban AST-XXXX...</code> — разблокировать ключ\n"
             "• <code>/info AST-XXXX...</code> — подробная инфа о ключе\n"
-            "• <code>/stats</code> — общая статистика продаж"
+            "• <code>/stats</code> — общая статистика продаж\n"
+            "• <code>/backup</code> — скачать файл базы данных"
         )
         tg_send_message(chat_id, welcome_text, reply_markup=build_main_keyboard())
 
@@ -398,6 +441,12 @@ def handle_tg_message(msg: dict):
             )
             tg_send_message(chat_id, info_text)
 
+    elif text == "/backup" or text == "/db":
+        if os.path.exists(DB_FILE):
+            tg_send_document(chat_id, DB_FILE, caption="💾 <b>Резервная копия базы данных Astarius Client</b>")
+        else:
+            tg_send_message(chat_id, "❌ Файл базы данных еще не создан.")
+
     elif text == "/stats":
         with get_db() as conn:
             total = conn.execute("SELECT COUNT(*) as c FROM keys").fetchone()["c"]
@@ -410,7 +459,8 @@ def handle_tg_message(msg: dict):
             f"• Всего создано ключей: <b>{total}</b>\n"
             f"• 🟢 Активных пользователей: <b>{activated}</b>\n"
             f"• 🟡 Неактивированных ключей: <b>{unactivated}</b>\n"
-            f"• 🔴 Заблокированных: <b>{banned}</b>"
+            f"• 🔴 Заблокированных: <b>{banned}</b>\n"
+            f"• 📁 Хранилище: <code>{DB_FILE}</code>"
         )
         tg_send_message(chat_id, stats_text, reply_markup=build_main_keyboard())
 
@@ -441,6 +491,11 @@ def handle_tg_callback(cb: dict):
             total = conn.execute("SELECT COUNT(*) as c FROM keys").fetchone()["c"]
             activated = conn.execute("SELECT COUNT(*) as c FROM keys WHERE hwid IS NOT NULL AND is_banned = 0").fetchone()["c"]
         tg_send_message(chat_id, f"📊 <b>Всего ключей:</b> {total}\n🟢 <b>Активно:</b> {activated}")
+    elif data == "backup_db":
+        if os.path.exists(DB_FILE):
+            tg_send_document(chat_id, DB_FILE, caption="💾 <b>Резервная копия базы данных Astarius Client</b>")
+        else:
+            tg_send_message(chat_id, "❌ Файл базы данных не найден.")
     elif data == "list_keys":
         with get_db() as conn:
             rows = conn.execute("SELECT * FROM keys ORDER BY id DESC LIMIT 10").fetchall()
@@ -487,7 +542,7 @@ if __name__ == "__main__":
     print("      ASTARIUS LICENSING & AUTH SERVER v1.4       ")
     print("==================================================")
     print(f"[*] Admin IDs: {ADMIN_IDS}")
-    print(f"[*] Database: {DB_FILE}")
+    print(f"[*] Database File: {DB_FILE}")
 
     # Start Telegram polling in background thread
     tg_thread = threading.Thread(target=telegram_polling_loop, daemon=True)
